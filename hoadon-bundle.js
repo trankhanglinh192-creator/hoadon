@@ -721,21 +721,29 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     await Promise.all(ws);
   }
 
-  // ---- biến tích lũy output ----
-  const ZIP = { files: [], xmlTexts: [] }; // files: {path, data}; xmlTexts: {path, text}
+  // ---- OUTPUT: lưu vào THƯ MỤC (showDirectoryPicker) hoặc gói .ZIP (fallback) ----
+  let OUT = null;          // {mode:'dir', root, subs:{}} | {mode:'zip', files:[]}
+  let KEEP_XML = true;
+  const XMLTEXTS = [];     // {path, text} — để tạo Excel
+  async function ensurePerm(h) { const o = { mode: "readwrite" }; if ((await h.queryPermission(o)) === "granted") return true; return (await h.requestPermission(o)) === "granted"; }
+  async function writeFile(dir, name, data) { let e; for (let a = 1; a <= 3; a++) { try { const fh = await dir.getFileHandle(name, { create: true }); const w = await fh.createWritable(); await w.write(data); await w.close(); return; } catch (x) { e = x; await sleep(200 * a); } } throw e; }
+  function subFor(folder) { if (!OUT.subs[folder]) OUT.subs[folder] = OUT.root.getDirectoryHandle(folder, { create: true }); return OUT.subs[folder]; }
+  async function emit(folder, filename, data) {
+    if (OUT.mode === "dir") { const sub = await subFor(folder); await writeFile(sub, filename, data); }
+    else OUT.files.push({ path: folder + "/" + filename, data });
+  }
 
   async function doUnit(u) {
     const cat = CATEGORIES[u.catKey]; const base = invoiceFileBase(cat, u.inv);
     if (u.kind === "xml") {
       const files = await getInvoiceXmlFiles(cat, u.inv);
       for (const f of files) {
-        const path = `${cat.folder}/${base}.${f.ext}`;
-        ZIP.files.push({ path, data: f.data });
-        if (f.ext === "xml") { try { ZIP.xmlTexts.push({ path, text: new TextDecoder("utf-8").decode(f.data) }); } catch (e) {} }
+        if (f.ext === "xml") { try { XMLTEXTS.push({ path: `${cat.folder}/${base}.xml`, text: new TextDecoder("utf-8").decode(f.data) }); } catch (e) {} }
+        if (KEEP_XML) await emit(cat.folder, `${base}.${f.ext}`, f.data);
       }
     } else {
       const detail = await getInvoiceDetail(cat, u.inv);
-      ZIP.files.push({ path: `${cat.folder}/${base}.html`, data: window.buildInvoiceFullHtml(detail) });
+      await emit(cat.folder, `${base}.html`, window.buildInvoiceFullHtml(detail));
     }
   }
 
@@ -765,7 +773,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
   }
 
   async function run() {
-    CANCELLED = false; $("hdbm-log").textContent = ""; ZIP.files = []; ZIP.xmlTexts = [];
+    CANCELLED = false;
     const token = getToken();
     if (!token) { alert("Chưa đăng nhập cổng thuế (không thấy token). Hãy đăng nhập rồi thử lại."); return; }
     window.__BM_TOKEN = token;
@@ -778,7 +786,22 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     if (!wantXml && !wantHtml && !wantXlsx) { alert("Chọn ít nhất một định dạng (XML / HTML / Excel)."); return; }
     const msts = ($("hdbm-mst").value || "").split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
     const concurrency = Math.max(1, Math.min(10, parseInt($("hdbm-conc").value, 10) || 2));
+    const ts = (() => { const d = new Date(), p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}h${p(d.getMinutes())}m`; })();
 
+    // chọn NƠI LƯU (phải làm sớm để giữ user-gesture từ cú bấm): thư mục nếu hỗ trợ, không thì gói .zip
+    KEEP_XML = wantXml; XMLTEXTS.length = 0;
+    if (window.showDirectoryPicker) {
+      let dir;
+      try { dir = await window.showDirectoryPicker({ mode: "readwrite" }); }
+      catch (e) { if (e && e.name === "AbortError") { setStatus("Đã hủy — chưa chọn thư mục lưu."); return; } }
+      if (dir) {
+        if (!(await ensurePerm(dir))) { alert("Cần cấp quyền ghi vào thư mục."); return; }
+        const root = await dir.getDirectoryHandle(`HoaDon_${ts}`, { create: true });
+        OUT = { mode: "dir", root, subs: {} };
+      } else { OUT = { mode: "zip", files: [] }; }
+    } else { OUT = { mode: "zip", files: [] }; }
+
+    $("hdbm-log").textContent = "";
     $("hdbm-start").disabled = true; $("hdbm-retry").style.display = "none"; $("hdbm-cancel").disabled = false;
     $("hdbm-progress").style.display = "block";
     try {
@@ -797,28 +820,29 @@ https://github.com/nodeca/pako/blob/main/LICENSE
       const counters = { done: 0, total: units.length, ok: 0, okXml: 0, okHtml: 0, failed: 0, noData: 0 };
       log(`Tổng ${jobs.length} hóa đơn (${units.length} file), ${concurrency} luồng. Bắt đầu tải…`);
       const { failures, noData } = await processUnits(units, counters);
-      LAST = { failures, noData, concurrency };
+      LAST = { failures, noData, concurrency, ts };
 
       // tạo Excel từ XML đã tải
       let xlsxBlob = null;
-      if (wantXlsx && ZIP.xmlTexts.length) { setStatus("Đang tạo file Excel…"); xlsxBlob = await window.__x2e.buildXlsxFromTexts(ZIP.xmlTexts); }
+      if (wantXlsx && XMLTEXTS.length) { setStatus("Đang tạo file Excel…"); xlsxBlob = await window.__x2e.buildXlsxFromTexts(XMLTEXTS); }
 
-      // nếu user KHÔNG muốn giữ file XML (chỉ lấy Excel) thì bỏ XML khỏi gói
-      let outFiles = ZIP.files;
-      if (!wantXml) outFiles = outFiles.filter((f) => !/\.xml$/i.test(f.path));
-
-      setStatus("Đang nén thành file .zip…");
-      const zip = new JSZip();
-      for (const f of outFiles) zip.file(f.path, f.data);
-      if (xlsxBlob) zip.file(`TrichXuat_HoaDon.xlsx`, xlsxBlob);
-      if (failures.length || noData.length) zip.file("_BaoCao.html", reportHtml(failures, noData));
-      const blob = await zip.generateAsync({ type: "blob" });
-      const ts = (() => { const d = new Date(), p = (n) => String(n).padStart(2, "0"); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}h${p(d.getMinutes())}m`; })();
-      downloadBlob(blob, `HoaDon_${ts}.zip`);
-
-      setBar(counters.total, counters.total);
       const extra = `${failures.length ? ", LỖI " + failures.length : ""}${noData.length ? ", " + noData.length + " HĐ không có file XML" : ""}`;
-      setStatus(`✅ Xong! ${counters.okXml} XML, ${counters.okHtml} HTML${xlsxBlob ? ", 1 Excel" : ""}${extra}. Đã tải về "HoaDon_${ts}.zip".`);
+      if (OUT.mode === "dir") {
+        if (xlsxBlob) await writeFile(OUT.root, "TrichXuat_HoaDon.xlsx", xlsxBlob);
+        if (failures.length || noData.length) await writeFile(OUT.root, "_BaoCao.html", reportHtml(failures, noData));
+        setBar(counters.total, counters.total);
+        setStatus(`✅ Xong! ${counters.okXml} XML, ${counters.okHtml} HTML${xlsxBlob ? ", 1 Excel" : ""}${extra}. Đã lưu vào thư mục "HoaDon_${ts}".`);
+      } else {
+        setStatus("Đang nén thành file .zip…");
+        const zip = new JSZip();
+        for (const f of OUT.files) zip.file(f.path, f.data);
+        if (xlsxBlob) zip.file("TrichXuat_HoaDon.xlsx", xlsxBlob);
+        if (failures.length || noData.length) zip.file("_BaoCao.html", reportHtml(failures, noData));
+        const blob = await zip.generateAsync({ type: "blob" });
+        downloadBlob(blob, `HoaDon_${ts}.zip`);
+        setBar(counters.total, counters.total);
+        setStatus(`✅ Xong! ${counters.okXml} XML, ${counters.okHtml} HTML${xlsxBlob ? ", 1 Excel" : ""}${extra}. Đã tải về "HoaDon_${ts}.zip".`);
+      }
       if (failures.length) { $("hdbm-retry").style.display = "inline-flex"; $("hdbm-retry").textContent = `↻ Tải lại ${failures.length} mục lỗi`; }
       log(CANCELLED ? "Đã dừng." : "Hoàn tất.");
     } catch (e) {
@@ -829,23 +853,24 @@ https://github.com/nodeca/pako/blob/main/LICENSE
 
   let LAST = null;
   async function retryFailed() {
-    if (!LAST || !LAST.failures.length) return;
+    if (!LAST || !LAST.failures.length || !OUT) return;
     const token = getToken(); if (!token) { alert("Chưa đăng nhập."); return; } window.__BM_TOKEN = token;
     CANCELLED = false; $("hdbm-start").disabled = true; $("hdbm-cancel").disabled = false; $("hdbm-retry").style.display = "none";
+    if (OUT.mode === "zip") OUT.files = [];   // gom lại cho gói bổ sung
     try {
       const units = LAST.failures.map((f) => ({ catKey: f.catKey, inv: f.inv, kind: f.kind }));
       const counters = { done: 0, total: units.length, ok: 0, okXml: 0, okHtml: 0, failed: 0, noData: 0 };
-      log(`↻ Tải lại ${units.length} mục lỗi (2 luồng)…`); setBar(0, units.length);
-      const { failures, noData } = await processUnits(units, counters); LAST.failures = failures;
+      log(`↻ Tải lại ${units.length} mục lỗi…`); setBar(0, units.length);
+      const { failures } = await processUnits(units, counters); LAST.failures = failures;
       setBar(counters.total, counters.total);
-      log(failures.length ? `Còn ${failures.length} mục lỗi.` : "✅ Đã tải lại xong các mục lỗi! (sẽ nằm trong lần tải kế hoặc bấm tải lại để gói)");
-      setStatus(`Tải lại xong: thêm ${counters.okXml} XML, ${counters.okHtml} HTML${failures.length ? ", còn lỗi " + failures.length : ""}.`);
-      // gói phần vừa tải lại thành 1 zip bổ sung
-      if (ZIP.files.length) {
-        const zip = new JSZip(); for (const f of ZIP.files) zip.file(f.path, f.data);
-        const blob = await zip.generateAsync({ type: "blob" });
-        downloadBlob(blob, `HoaDon_TaiLai_${Date.now()}.zip`);
+      if (OUT.mode === "dir") {
+        setStatus(`Tải lại xong: thêm ${counters.okXml} XML, ${counters.okHtml} HTML${failures.length ? ", còn lỗi " + failures.length : ""}. Đã lưu vào thư mục "HoaDon_${LAST.ts}".`);
+      } else {
+        const zip = new JSZip(); for (const f of OUT.files) zip.file(f.path, f.data);
+        const blob = await zip.generateAsync({ type: "blob" }); downloadBlob(blob, `HoaDon_TaiLai_${Date.now()}.zip`);
+        setStatus(`Tải lại xong: thêm ${counters.okXml} XML, ${counters.okHtml} HTML${failures.length ? ", còn lỗi " + failures.length : ""}.`);
       }
+      log(failures.length ? `Còn ${failures.length} mục lỗi.` : "✅ Đã tải lại xong các mục lỗi!");
       if (failures.length) { $("hdbm-retry").style.display = "inline-flex"; $("hdbm-retry").textContent = `↻ Tải lại ${failures.length} mục lỗi`; }
     } catch (e) { setStatus("❌ Lỗi: " + e.message); }
     finally { $("hdbm-start").disabled = false; $("hdbm-cancel").disabled = true; }
@@ -931,7 +956,7 @@ https://github.com/nodeca/pako/blob/main/LICENSE
     <button id="hdbm-retry">↻ Tải lại lỗi</button>
   </div>
   <div id="hdbm-progress"><div id="hdbm-track"><div id="hdbm-bar"></div></div><div id="hdbm-status"></div><pre id="hdbm-log"></pre></div>
-  <div class="hdbm-hint">Kết quả tải về dưới dạng <b>1 file .zip</b> (trong đó chia thư mục theo loại + file Excel nếu chọn).</div>
+  <div class="hdbm-hint">Bấm "Bắt đầu tải" sẽ hỏi <b>chọn thư mục lưu</b> → file .xml/.html lưu thẳng vào thư mục con theo loại (+ Excel nếu chọn). Nếu trình duyệt không hỗ trợ chọn thư mục, sẽ tải về 1 file .zip.</div>
 </div>`;
 
   const style = document.createElement("style"); style.id = "hdbm-style"; style.textContent = css; document.head.appendChild(style);
